@@ -215,8 +215,10 @@ def load_model_state_dict_from_checkpoint(
 
     from cosmos_policy._src.imaginaire.utils.checkpoint_db import get_checkpoint_path
 
-    load_from_local = True
     local_s3_ckpt_fp = get_checkpoint_path(cur_key_ckpt_full_path)
+    # For local DCP checkpoints (directories containing .distcp files),
+    # easy_io.load() does not support directories — use the DCP loading path instead.
+    load_from_local = not (checkpoint_format == "dcp" and os.path.isdir(local_s3_ckpt_fp))
 
     if SMOKE:
         return model
@@ -353,6 +355,9 @@ def load_model_state_dict_from_checkpoint(
 
     # Clear unused reserved memory from fp32
     torch.cuda.empty_cache()
+    # Reject inert LoRA checkpoints at inference load time so evaluation does not silently run the base model.
+    if hasattr(model, "validate_lora_parameters_or_raise"):
+        model.validate_lora_parameters_or_raise(stage="inference checkpoint load")
     return model
 
 

@@ -12,6 +12,13 @@
 # dir@exchange.nvidia.com.
 # -----------------------------------------------------------------------------
 
+# uv run --extra cu128 --group robocasa --python 3.10 \
+#   torchrun --nproc_per_node=8 --master_port=12341 -m cosmos_policy.scripts.train \
+#   --config=cosmos_policy/config/config.py -- \
+#   experiment="cosmos_predict2_2b_480p_robocasa_50_demos_per_task" \
+#   trainer.grad_accum_iter=4
+
+
 import os
 
 from hydra.core.config_store import ConfigStore
@@ -145,7 +152,7 @@ cosmos_predict2_2b_480p_libero = LazyDict(
             context_parallel_size=1,
         ),
         checkpoint=dict(
-            load_path=get_checkpoint_path("hf://nvidia/Cosmos-Predict2-2B-Video2World/model-480p-16fps.pt"),
+            load_path=get_checkpoint_path("/workspace/models/Cosmos-Predict2-2B-Video2World/model-480p-16fps.pt"),  #("hf://nvidia/Cosmos-Predict2-2B-Video2World/model-480p-16fps.pt"), # ("/workspace/models/Cosmos-Predict2-2B-Video2World/model-480p-16fps.pt"),
             load_training_state=False,  # This means do not load train state from the base checkpoint above (load_path); but when resuming this job, will load train state
             strict_resume=False,
             save_iter=1000,
@@ -235,7 +242,7 @@ cosmos_predict2_2b_480p_robocasa_50_demos_per_task = LazyDict(
             config=dict(
                 state_t=11,  # Latent temporal dim (blank, proprio, wrist image, primary image, secondary image, action, future proprio, future wrist image, future primary image, future secondary image, value)
                 min_num_conditional_frames=5,  # 1 blank, 4 conditioning (proprio, wrist image, primary image, secondary image)
-                max_num_conditional_frames=5,  # 1 blank, 4 conditioning (proprio, wrist image, primary image, secondary image)
+                max_num_conditional_frames=5,  # 1 blank, 4 conditio模式ning (proprio, wrist image, primary image, secondary image)
                 tokenizer=dict(
                     chunk_duration=41,  # 1 blank + 40 images (4 proprio, 4 wrist image, 4 primary image, 4 secondary image, 4 action, 4 future proprio, 4 future wrist, 4 future primary, 4 future secondary, 4 value)
                 ),
@@ -401,9 +408,9 @@ cosmos_predict2_2b_480p_aloha_185_demos_4_tasks_mixture_foldshirt15_candiesinbow
         ],
         checkpoint=dict(
             # Resume from 50K checkpoint of base Cosmos Policy run
-            load_path=get_checkpoint_path(
-                "hf://nvidia/Cosmos-Policy-ALOHA-Predict2-2B/Cosmos-Policy-ALOHA-Predict2-2B.pt"
-            ),
+            # Keep this as a plain local path so importing all experiment configs does not
+            # trigger a HuggingFace download for unrelated LIBERO/RoboCasa runs.
+            load_path="/workspace/models/Cosmos-Policy-ALOHA-Predict2-2B/Cosmos-Policy-ALOHA-Predict2-2B.pt",
         ),
         scheduler=dict(
             # LR decay for 15K steps in cycle #1, then decay by 5x and stay constant forever in cycle #2

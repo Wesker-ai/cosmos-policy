@@ -14,6 +14,7 @@
 # limitations under the License.
 
 import os
+import re
 import threading
 from collections import namedtuple
 from typing import Any, Dict, Optional, Set, Tuple, Union
@@ -45,6 +46,12 @@ class Checkpointer(AbstractCheckpointer):
         "scheduler": "scheduler",
         "trainer": "",
     }
+    # Match iter checkpoint artifacts like:
+    # - iter_000000500.pt (trainer)
+    # - iter_000000500_model.pt / _optim.pt / _scheduler.pt
+    _ITER_PT_PATTERN = re.compile(r"^iter_(\d{9})(?:_.*)?\.pt$")
+    # Match optional per-iteration metadata sidecar file.
+    _ITER_TRAINED_RECORD_PATTERN = re.compile(r"^iter_(\d{9})_trained_data_record\.json$")
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -190,10 +197,61 @@ class Checkpointer(AbstractCheckpointer):
                         checkpoint_file, state_dict["model"].state_dict["trained_data_record"]
                     )
 
+            # Keep only the latest N iterations to control disk usage.
+            if self.mp_rank == 0 and self.rank_dp_w_cp == 0:
+                self._cleanup_old_checkpoints()
+
             iteration = int(checkpoint_file.replace("iter_", "").replace(".pt", ""))
             self.callbacks.on_save_checkpoint_success(iteration=iteration)
         except Exception as e:  # noqa: BLE001
             log.exception(f"Checkpoint failed to upload: {e}", rank0_only=not self.verbose)
+
+    def _extract_iteration_from_filename(self, filename: str) -> int | None:
+        match = self._ITER_PT_PATTERN.match(filename)
+        if match:
+            return int(match.group(1))
+        match = self._ITER_TRAINED_RECORD_PATTERN.match(filename)
+        if match:
+            return int(match.group(1))
+        return None
+
+    def _cleanup_old_checkpoints(self) -> None:
+        # Disk-retention control:
+        # keep latest `max_to_keep` iteration groups and prune older ones.
+        max_to_keep = int(getattr(self.config_checkpoint, "max_to_keep", 0) or 0)
+        if max_to_keep <= 0:
+            return
+
+        try:
+            files = list(
+                easy_io.list_dir_or_file(
+                    self.save_dirname,
+                    list_dir=False,
+                    list_file=True,
+                    recursive=False,
+                    backend_key=self.save_s3_backend_key,
+                )
+            )
+            iter_to_files: dict[int, list[str]] = {}
+            for relpath in files:
+                filename = os.path.basename(relpath)
+                iteration = self._extract_iteration_from_filename(filename)
+                if iteration is None:
+                    continue
+                # Group all files by iteration so we delete model/optim/scheduler/trainer together.
+                iter_to_files.setdefault(iteration, []).append(os.path.join(self.save_dirname, relpath))
+
+            if len(iter_to_files) <= max_to_keep:
+                return
+
+            stale_iters = sorted(iter_to_files.keys())[: len(iter_to_files) - max_to_keep]
+            for stale_iter in stale_iters:
+                for file_path in iter_to_files[stale_iter]:
+                    easy_io.remove(file_path, backend_key=self.save_s3_backend_key)
+                    self.print(f"Removed stale checkpoint file: {file_path}")
+        except Exception as e:  # noqa: BLE001
+            # Do not fail training if cleanup fails; this is a best-effort disk management.
+            log.warning(f"Checkpoint cleanup failed: {e}", rank0_only=not self.verbose)
 
     def format_checkpoint_filename(self, model: ImaginaireModel, iteration: int) -> str:
         """Generate the checkpoint file name.

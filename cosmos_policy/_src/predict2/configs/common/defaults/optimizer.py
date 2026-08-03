@@ -25,6 +25,8 @@ AdamWConfig = L(get_base_optimizer)(
     weight_decay=0.1,
     betas=[0.9, 0.99],
     optim_type="adamw",
+    lora_lr=None,
+    unfrozen_base_lr=None,
     eps=1e-8,
     fused=True,
 )
@@ -35,6 +37,8 @@ FusedAdamWConfig: LazyDict = L(get_base_optimizer)(
     weight_decay=0.1,
     betas=[0.9, 0.99],
     optim_type="fusedadam",
+    lora_lr=None,
+    unfrozen_base_lr=None,
     eps=1e-8,
     master_weights=True,
     capturable=True,

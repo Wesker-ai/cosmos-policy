@@ -78,6 +78,8 @@ class LIBERODataset(Dataset):
         treat_success_rollouts_as_demos: bool = False,
         return_value_function_returns: bool = True,
         gamma: float = 0.99,
+        lazy_load_demos: bool = False,
+        target_suites: str = "",
     ):
         """
         Initialize LIBERO dataset for training.
@@ -103,6 +105,8 @@ class LIBERODataset(Dataset):
             treat_success_rollouts_as_demos (bool): If True, copy successful rollout episodes into demonstration dataset (self.data)
             return_value_function_returns (bool): If True, returns value function returns for rollout episodes
             gamma (float): Discount factor for value function returns
+            lazy_load_demos (bool): If True, only load demo metadata at initialization and load frames on demand.
+            target_suites (str): Comma-separated LIBERO suite names to keep, e.g. "libero_10".
         """
         self.data_dir = data_dir
         self.chunk_size = chunk_size
@@ -123,6 +127,8 @@ class LIBERODataset(Dataset):
         self.treat_success_rollouts_as_demos = treat_success_rollouts_as_demos
         self.return_value_function_returns = return_value_function_returns
         self.gamma = gamma
+        self.lazy_load_demos = lazy_load_demos
+        self.target_suites = [suite.strip() for suite in target_suites.split(",") if suite.strip()]
 
         assert self.use_wrist_images or self.use_third_person_images, (
             "Must use at least one of wrist images or third-person images!"
@@ -130,6 +136,8 @@ class LIBERODataset(Dataset):
 
         # Get all HDF5 files in data directory
         hdf5_files = get_hdf5_files(data_dir)
+        if self.target_suites:
+            hdf5_files = [file for file in hdf5_files if self._matches_target_suite(self._suite_from_demo_file(file))]
 
         # In debug mode, only load the first demo
         if os.environ.get("DEBUGGING", "False").lower() == "true":
@@ -142,6 +150,16 @@ class LIBERODataset(Dataset):
                 f"Error: Rollout data directory '{self.rollout_data_dir}' does not exist."
             )
             rollout_hdf5_files = get_hdf5_files(self.rollout_data_dir)
+            if self.target_suites:
+                rollout_hdf5_files = [
+                    file for file in rollout_hdf5_files if self._matches_target_suite(self._suite_from_rollout_file(file))
+                ]
+
+        if self.target_suites and not hdf5_files and not rollout_hdf5_files:
+            raise ValueError(
+                f"No LIBERO data matched target_suites={self.target_suites} in "
+                f"data_dir={self.data_dir!r} or rollout_data_dir={self.rollout_data_dir!r}"
+            )
 
         # Load all episodes into RAM
         # Save dataset in this structure:
@@ -158,6 +176,7 @@ class LIBERODataset(Dataset):
         #   }
         # }
         self.data = {}
+        self.demo_episode_metadata = {}
         self.rollout_episode_metadata = {}  # For lazy loading: episode_idx -> metadata dict
         self.num_episodes = 0
         self.num_steps = 0
@@ -178,6 +197,47 @@ class LIBERODataset(Dataset):
                     for demo_key in tqdm(sorted_demo_keys):
                         # Determine whether the dataset stores raw RGB frames or JPEG bytes
                         obs_group = f[f"data/{demo_key}/obs"]
+                        is_jpeg = "agentview_rgb_jpeg" in obs_group
+
+                        if "agentview_rgb" in obs_group:
+                            num_steps = len(obs_group["agentview_rgb"])
+                        elif "agentview_rgb_jpeg" in obs_group:
+                            num_steps = len(obs_group["agentview_rgb_jpeg"])
+                        else:
+                            raise KeyError("Neither 'agentview_rgb' nor 'agentview_rgb_jpeg' found in HDF5 file.")
+
+                        # Compute language instruction
+                        raw_file_string = os.path.basename(file).split("/")[-1]
+                        words = raw_file_string[:-10].split("_")
+                        command = ""
+                        for w in words:
+                            if "SCENE" in w:
+                                command = ""
+                                continue
+                            command = command + w + " "
+                        command = command[:-1]
+                        self.unique_commands.add(command)
+
+                        returns = None
+                        if self.return_value_function_returns:
+                            returns = compute_monte_carlo_returns(num_steps, terminal_reward=1.0, gamma=self.gamma)
+
+                        suite_name = self._suite_from_demo_file(file)
+
+                        if self.lazy_load_demos:
+                            self.demo_episode_metadata[self.num_episodes] = dict(
+                                file_path=file,
+                                demo_key=demo_key,
+                                command=command,
+                                num_steps=num_steps,
+                                suite=suite_name,
+                                is_jpeg=is_jpeg,
+                                returns=returns.copy() if returns is not None else None,
+                            )
+                            self.num_episodes += 1
+                            self.num_steps += num_steps
+                            continue
+
                         # Agent-view (third-person) images
                         if "agentview_rgb" in obs_group:
                             images = obs_group["agentview_rgb"][:]  # (T, H, W, 3) uint8
@@ -200,21 +260,6 @@ class LIBERODataset(Dataset):
                         proprio = f[f"data/{demo_key}/robot_states"][:].astype(
                             np.float32
                         )  # (episode_len, proprio_dim=9), float32
-                        # Compute language instruction
-                        raw_file_string = os.path.basename(file).split("/")[-1]
-                        words = raw_file_string[:-10].split("_")
-                        command = ""
-                        for w in words:
-                            if "SCENE" in w:
-                                command = ""
-                                continue
-                            command = command + w + " "
-                        command = command[:-1]
-                        self.unique_commands.add(command)
-                        num_steps = len(images)
-                        # Add value function returns if applicable
-                        if self.return_value_function_returns:
-                            returns = compute_monte_carlo_returns(num_steps, terminal_reward=1.0, gamma=self.gamma)
                         # Add entry to dataset dict
                         self.data[self.num_episodes] = dict(
                             images=images,
@@ -223,9 +268,7 @@ class LIBERODataset(Dataset):
                             actions=actions,
                             command=command,
                             num_steps=num_steps,
-                            suite=os.path.relpath(file, self.data_dir).split(os.sep)[
-                                0
-                            ],  # Task suite folder name (e.g. libero_spatial_no_noops_rerendered)
+                            suite=suite_name,  # Task suite folder name (e.g. libero_spatial_no_noops_rerendered)
                             returns=returns.copy() if self.return_value_function_returns else None,
                         )
                         # Update number of episodes
@@ -244,6 +287,11 @@ class LIBERODataset(Dataset):
                 self.t5_text_embeddings = pickle.load(file)
 
         # Calculate dataset statistics if the stats file doesn't exist
+        if self.lazy_load_demos and not os.path.exists(os.path.join(self.data_dir, "dataset_statistics.json")):
+            raise FileNotFoundError(
+                "LIBERODataset(lazy_load_demos=True) requires precomputed dataset_statistics.json. "
+                "Run once with lazy_load_demos=False or provide a dataset directory that already contains statistics."
+            )
         self.dataset_stats = load_or_compute_dataset_statistics(
             data_dir=self.data_dir,
             data=self.data,
@@ -252,12 +300,20 @@ class LIBERODataset(Dataset):
 
         # Normalize actions and/or proprio
         if self.normalize_actions or self.normalize_proprio:
-            if self.normalize_actions:
-                self.data = rescale_data(self.data, self.dataset_stats, "actions")
-            if self.normalize_proprio:
-                self.data = rescale_data(self.data, self.dataset_stats, "proprio")
+            if not self.lazy_load_demos:
+                if self.normalize_actions:
+                    self.data = rescale_data(self.data, self.dataset_stats, "actions")
+                if self.normalize_proprio:
+                    self.data = rescale_data(self.data, self.dataset_stats, "proprio")
 
             # Calculate post-normalization action statistics
+            if self.lazy_load_demos and not os.path.exists(
+                os.path.join(self.data_dir, "dataset_statistics_post_norm.json")
+            ):
+                raise FileNotFoundError(
+                    "LIBERODataset(lazy_load_demos=True) requires precomputed "
+                    "dataset_statistics_post_norm.json when actions/proprio are normalized."
+                )
             self.dataset_stats_post_norm = load_or_compute_post_normalization_statistics(
                 data_dir=self.data_dir,
                 data=self.data,
@@ -331,16 +387,8 @@ class LIBERODataset(Dataset):
                     actions = episode_data["actions"]
                     proprio = episode_data["proprio"]
 
-                    # Determine suite name from rollout directory (for balanced sampling bookkeeping)
-                    if "suite=libero_spatial" in ep_meta["file_path"]:
-                        suite_name = "libero_spatial"
-                    elif "suite=libero_object" in ep_meta["file_path"]:
-                        suite_name = "libero_object"
-                    elif "suite=libero_goal" in ep_meta["file_path"]:
-                        suite_name = "libero_goal"
-                    elif "suite=libero_10" in ep_meta["file_path"]:
-                        suite_name = "libero_10"
-                    else:
+                    suite_name = self._suite_from_rollout_file(ep_meta["file_path"])
+                    if not suite_name:
                         raise ValueError(
                             f"Could not determine suite name from rollout file path: {ep_meta['file_path']}"
                         )
@@ -398,6 +446,21 @@ class LIBERODataset(Dataset):
         self.adjusted_failure_rollout_count = result["adjusted_failure_rollout_count"]
         self.epoch_length = result["epoch_length"]
 
+    def _matches_target_suite(self, suite_name: str) -> bool:
+        return not self.target_suites or suite_name in self.target_suites
+
+    def _suite_from_demo_file(self, file_path: str) -> str:
+        suite_dir = os.path.relpath(file_path, self.data_dir).split(os.sep)[0]
+        return suite_dir.removesuffix("_regen")
+
+    @staticmethod
+    def _suite_from_rollout_file(file_path: str) -> str:
+        basename = os.path.basename(file_path)
+        marker = "suite="
+        if marker not in basename:
+            return ""
+        return basename.split(marker, 1)[1].split("--", 1)[0]
+
     def _build_step_index_mapping(self):
         """Build a mapping from global step index to (episode index, relative index within episode)."""
         self._step_to_episode_map = {}
@@ -412,6 +475,13 @@ class LIBERODataset(Dataset):
                 self._step_to_episode_map[self._total_steps] = (episode_idx, i)
                 self._suite_to_step_indices[episode_data["suite"]].append(self._total_steps)
                 self._total_steps += 1
+        if self.lazy_load_demos:
+            for episode_idx, episode_metadata in self.demo_episode_metadata.items():
+                num_steps = episode_metadata["num_steps"]
+                for i in range(num_steps):
+                    self._step_to_episode_map[self._total_steps] = (episode_idx, i)
+                    self._suite_to_step_indices[episode_metadata["suite"]].append(self._total_steps)
+                    self._total_steps += 1
 
         # Additional bookkeeping for balanced sampling
         self._suites = list(self._suite_to_step_indices.keys())
@@ -426,6 +496,69 @@ class LIBERODataset(Dataset):
         self._rollout_success_total_steps = result["_rollout_success_total_steps"]
         self._rollout_failure_total_steps = result["_rollout_failure_total_steps"]
         self._rollout_total_steps = result["_rollout_total_steps"]
+
+    def _load_demo_episode_data(self, episode_metadata, frame_indices=None, action_start_idx=None, action_end_idx=None):
+        file_path = episode_metadata["file_path"]
+        demo_key = episode_metadata["demo_key"]
+
+        with h5py.File(file_path, "r") as f:
+            obs_group = f[f"data/{demo_key}/obs"]
+            load_all = frame_indices is None
+
+            if episode_metadata["is_jpeg"]:
+                if load_all:
+                    images = decode_jpeg_bytes_dataset(obs_group["agentview_rgb_jpeg"])
+                    wrist_images = decode_jpeg_bytes_dataset(obs_group["eye_in_hand_rgb_jpeg"])
+                else:
+                    images = {}
+                    wrist_images = {}
+                    for idx in sorted(frame_indices):
+                        images[idx] = decode_single_jpeg_frame(obs_group["agentview_rgb_jpeg"][idx])
+                        wrist_images[idx] = decode_single_jpeg_frame(obs_group["eye_in_hand_rgb_jpeg"][idx])
+            else:
+                if load_all:
+                    images = obs_group["agentview_rgb"][:]
+                    wrist_images = obs_group["eye_in_hand_rgb"][:]
+                else:
+                    images = {}
+                    wrist_images = {}
+                    for idx in sorted(frame_indices):
+                        images[idx] = obs_group["agentview_rgb"][idx]
+                        wrist_images[idx] = obs_group["eye_in_hand_rgb"][idx]
+
+            # Actions are small compared to images. Keep the full episode action
+            # array so the existing chunk indexing logic remains unchanged.
+            actions = f[f"data/{demo_key}/actions"][:].astype(np.float32)
+
+            if frame_indices is not None and not load_all:
+                proprio = {}
+                for idx in sorted(frame_indices):
+                    proprio[idx] = f[f"data/{demo_key}/robot_states"][idx].astype(np.float32)
+            else:
+                proprio = f[f"data/{demo_key}/robot_states"][:].astype(np.float32)
+
+            if self.normalize_actions:
+                actions = rescale_episode_data({"actions": actions}, self.dataset_stats, "actions")
+            if self.normalize_proprio:
+                if isinstance(proprio, dict):
+                    for idx in proprio:
+                        proprio[idx] = rescale_episode_data(
+                            {"proprio": proprio[idx].reshape(1, -1)}, self.dataset_stats, "proprio"
+                        ).flatten()
+                else:
+                    proprio = rescale_episode_data({"proprio": proprio}, self.dataset_stats, "proprio")
+
+        return dict(
+            images=images,
+            wrist_images=wrist_images,
+            proprio=proprio,
+            actions=actions,
+            command=episode_metadata["command"],
+            num_steps=episode_metadata["num_steps"],
+            suite=episode_metadata["suite"],
+            returns=episode_metadata.get("returns"),
+            is_jpeg=episode_metadata["is_jpeg"],
+        )
 
     def _load_rollout_episode_data(self, episode_metadata):
         """
@@ -520,7 +653,24 @@ class LIBERODataset(Dataset):
             # Using global step index, get episode index and relative step index within that episode
             episode_idx, relative_step_idx = self._step_to_episode_map[global_step_idx]
             episode_metadata = None
-            episode_data = self.data[episode_idx]
+            if self.lazy_load_demos:
+                episode_metadata = self.demo_episode_metadata[episode_idx]
+                future_frame_idx_temp = min(relative_step_idx + self.chunk_size, episode_metadata["num_steps"] - 1)
+                frame_indices_needed = {relative_step_idx, future_frame_idx_temp}
+                next_relative_step_idx_temp = min(relative_step_idx + self.chunk_size, episode_metadata["num_steps"] - 1)
+                next_future_frame_idx_temp = min(
+                    next_relative_step_idx_temp + self.chunk_size, episode_metadata["num_steps"] - 1
+                )
+                frame_indices_needed.add(next_future_frame_idx_temp)
+                action_end_idx = min(next_relative_step_idx_temp + self.chunk_size, episode_metadata["num_steps"])
+                episode_data = self._load_demo_episode_data(
+                    episode_metadata,
+                    frame_indices=frame_indices_needed,
+                    action_start_idx=relative_step_idx,
+                    action_end_idx=action_end_idx,
+                )
+            else:
+                episode_data = self.data[episode_idx]
             global_rollout_idx = -1  # Not applicable for demonstration data
         elif sample_type == "success_rollout":
             # Success rollout sample
@@ -691,7 +841,9 @@ class LIBERODataset(Dataset):
         # Get return for value function prediction
         if self.return_value_function_returns:
             return_timestep = future_frame_idx
-            if episode_metadata is not None:
+            if sample_type == "demo" and self.lazy_load_demos:
+                value_function_return = self.demo_episode_metadata[episode_idx]["returns"][return_timestep]
+            elif episode_metadata is not None:
                 value_function_return = episode_metadata["returns"][return_timestep]
             else:
                 value_function_return = episode_data["returns"][return_timestep]
@@ -707,7 +859,9 @@ class LIBERODataset(Dataset):
         # Return the next value function return as well
         if self.return_value_function_returns:
             return_timestep = next_future_frame_idx
-            if episode_metadata is not None:
+            if sample_type == "demo" and self.lazy_load_demos:
+                next_value_function_return = self.demo_episode_metadata[episode_idx]["returns"][return_timestep]
+            elif episode_metadata is not None:
                 next_value_function_return = episode_metadata["returns"][return_timestep]
             else:
                 next_value_function_return = episode_data["returns"][return_timestep]

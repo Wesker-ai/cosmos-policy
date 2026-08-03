@@ -114,6 +114,15 @@ def make_config_v2():
     from cosmos_policy.config.experiment.cosmos_policy_experiment_configs import register_configs as rc
 
     rc()
+
+    # [LoRA] 注册 LoRA 训练/推理 experiment configs（新增）
+    # cosmos_policy_lora_configs.py 定义了单卡低显存 LoRA 训练配置，
+    # 通过此处显式调用保证在 Hydra ConfigStore 中可被 experiment="..." 引用。
+    # 独立注册函数而非并入上方 rc()，是为了不修改原始 experiment configs 文件。
+    from cosmos_policy.config.experiment.cosmos_policy_lora_configs import register_configs as rc_lora
+
+    rc_lora()
+
     from cosmos_policy.config.callbacks import register_configs as rc
 
     rc()

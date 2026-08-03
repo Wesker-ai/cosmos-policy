@@ -641,3 +641,113 @@ def register_configs():
         name="wandb_callback_actions",
         node=WANDB_CALLBACK_ACTIONS,
     )
+    # [LoRA] 注册单卡安全的 wandb callback（新增）
+    # 原因：WandbCallback 内部的 _LossRecordNoEDM.get_stat() 和 _LossRecord.get_stat()
+    # 无条件调用 dist.all_reduce，单卡训练时 torch.distributed 未初始化会抛异常。
+    # WandbCallbackSingleGpu 继承 WandbCallback，覆盖 get_stat 逻辑，
+    # 在 dist 未初始化时跳过 all_reduce，直接返回本地均值，多卡时行为与原版完全一致。
+    cs.store(
+        group="callbacks",
+        package="trainer.callbacks",
+        name="wandb_callback_actions_single_gpu",
+        node=WANDB_CALLBACK_ACTIONS_SINGLE_GPU,
+    )
+
+
+# ---------------------------------------------------------------------------
+# [LoRA] 单卡安全的 WandbCallback（新增）
+#
+# 问题根源：
+#   _LossRecordNoEDM.get_stat()（callbacks.py:44）和
+#   _LossRecord.get_stat()（wandb_log.py:48）中直接调用 dist.all_reduce，
+#   单卡时 torch.distributed 未初始化，调用会抛 RuntimeError。
+#
+# 解决方案：
+#   子类化 WandbCallback，用 monkey-patch 方式在实例化时将所有
+#   _LossRecordNoEDM / _LossRecord 替换为安全版本，
+#   安全版本在 dist 未初始化时跳过 all_reduce。
+#   多卡时 dist.is_initialized() 为 True，行为与原版完全一致。
+#
+# 不修改原始 WandbCallback / _LossRecordNoEDM / _LossRecord，
+# 保证全参微调路径不受影响。
+# ---------------------------------------------------------------------------
+@dataclass
+class _LossRecordNoEDMSafe(_LossRecordNoEDM):
+    """单卡安全版：dist 未初始化时跳过 all_reduce，直接返回本地均值。"""
+
+    def get_stat(self) -> float:
+        if self.iter_count > 0:
+            avg_loss = self.loss / self.iter_count
+            # 仅在多卡环境下做跨卡聚合，单卡直接用本地值
+            if dist.is_available() and dist.is_initialized():
+                dist.all_reduce(avg_loss, op=dist.ReduceOp.AVG)
+            avg_loss = avg_loss.item()
+        else:
+            avg_loss = 0
+        self.reset()
+        return avg_loss
+
+
+class _LossRecordSafe:
+    """单卡安全版 _LossRecord：dist 未初始化时跳过 all_reduce。"""
+
+    def __init__(self):
+        self.loss = 0
+        self.iter_count = 0
+        self.edm_loss = 0
+
+    def reset(self):
+        self.loss = 0
+        self.iter_count = 0
+        self.edm_loss = 0
+
+    def get_stat(self):
+        if self.iter_count > 0:
+            avg_loss = self.loss / self.iter_count
+            avg_edm_loss = self.edm_loss / self.iter_count
+            if dist.is_available() and dist.is_initialized():
+                dist.all_reduce(avg_loss, op=dist.ReduceOp.AVG)
+                dist.all_reduce(avg_edm_loss, op=dist.ReduceOp.AVG)
+            avg_loss = avg_loss.item()
+            avg_edm_loss = avg_edm_loss.item()
+        else:
+            avg_loss = 0
+            avg_edm_loss = 0
+        self.reset()
+        return avg_loss, avg_edm_loss
+
+
+class WandbCallbackSingleGpu(WandbCallback):
+    """
+    单卡安全的 WandbCallback。
+
+    WandbCallback 在 __init__ 中创建了大量 _LossRecordNoEDM / _LossRecord 实例，
+    这里在 super().__init__() 之后将它们全部替换为安全版本，
+    避免修改父类代码的同时解决单卡 dist.all_reduce 崩溃问题。
+    """
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        # 替换所有 _LossRecord（含 edm_loss 字段）为安全版
+        for attr_name in list(vars(self)):
+            val = getattr(self, attr_name)
+            if isinstance(val, _LossRecordNoEDM):
+                # 将 _LossRecordNoEDM 实例替换为安全版，保留当前累积值
+                safe = _LossRecordNoEDMSafe(loss=val.loss, iter_count=val.iter_count)
+                setattr(self, attr_name, safe)
+            elif type(val).__name__ == "_LossRecord":
+                # 将 _LossRecord 实例替换为安全版
+                safe = _LossRecordSafe()
+                safe.loss = val.loss
+                safe.iter_count = val.iter_count
+                safe.edm_loss = val.edm_loss
+                setattr(self, attr_name, safe)
+
+
+WANDB_CALLBACK_ACTIONS_SINGLE_GPU = dict(
+    wandb=L(WandbCallbackSingleGpu)(
+        save_s3=False,  # 单卡场景不上传 S3
+        logging_iter_multipler=1,
+        save_logging_iter_multipler=10,
+    ),
+)

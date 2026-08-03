@@ -118,12 +118,25 @@ class Text2WorldModelConfig:
     lora_alpha: int = 32
     lora_target_modules: str = "q_proj,k_proj,v_proj,output_proj,mlp.layer1,mlp.layer2"
     init_lora_weights: bool = True
+    lora_num_experts: int = 1
+    lora_expert_combine_strategy: str = "mean"
+    lora_expert_orthogonal_weight: float = 0.0
+    lora_expert_orthogonal_apply_to: str = "delta_w"
+    lora_mog_regularization_weight: float = 0.0
+    lora_mog_num_modes: int = 4
+    lora_mog_sigma: float = 0.05
+    lora_mog_mode_spacing: float = 0.05
+    lora_mog_anchor_init: bool = True
+    lora_mog_apply_to: str = "lora_B"
+    unfreeze_last_n_blocks: int = 0
+    unfreeze_final_layer: bool = False
     use_wan_fp32_strategy: bool = False  # if True, use WAN FP32 strategy for rectified flow
     use_flowunipc_scheduler: bool = False  # if True, use FlowUniPCMultistepScheduler for inference. Currently only I2V is supported for this scheduler.
 
     def __attrs_post_init__(self):
         assert self.scaling in ["edm", "rectified_flow"]
         assert self.text_encoder_class in ["T5", "umT5", "reason1_2B", "reason1_7B", "reason1p1_7B", "qwen0.5B"]
+        assert int(self.unfreeze_last_n_blocks) >= 0, "unfreeze_last_n_blocks must be non-negative"
 
 
 class DiffusionModel(ImaginaireModel):
@@ -210,25 +223,33 @@ class DiffusionModel(ImaginaireModel):
         with misc.timer("Creating PyTorch model"):
             with torch.device(init_device):
                 net = lazy_instantiate(config.net)
-                if config.use_lora:
-                    self.add_lora(
-                        net,
-                        lora_rank=config.lora_rank,
-                        lora_alpha=config.lora_alpha,
-                        lora_target_modules=config.lora_target_modules,
-                        init_lora_weights=config.init_lora_weights,
-                    )
 
             self._param_count = count_params(net, verbose=False)
-
-            if self.fsdp_device_mesh:
-                net.fully_shard(mesh=self.fsdp_device_mesh)
-                net = fully_shard(net, mesh=self.fsdp_device_mesh, reshard_after_forward=True)
 
             with misc.timer("meta to cuda and broadcast model states"):
                 net.to_empty(device="cuda")
                 # IMPORTANT: (qsh) model init should not depends on current tensor shape, or it can handle Dtensor shape.
                 net.init_weights()
+
+            if config.use_lora:
+                # Inject LoRA only after the base network has been materialized and initialized.
+                # Injecting before `to_empty()` / `init_weights()` can wipe PEFT's A~N(0, ·), B=0 init
+                # and leave both LoRA matrices at zero, which makes the adapter permanently inert.
+                net = self.add_lora(
+                    net,
+                    lora_rank=config.lora_rank,
+                    lora_alpha=config.lora_alpha,
+                    lora_target_modules=config.lora_target_modules,
+                    init_lora_weights=config.init_lora_weights,
+                )
+                # Fail fast if a future refactor reintroduces all-zero LoRA weights at construction time.
+                self.validate_lora_parameters_or_raise(network=net, stage="model build")
+
+            self.unfreeze_selected_base_parameters(net)
+
+            if self.fsdp_device_mesh:
+                net.fully_shard(mesh=self.fsdp_device_mesh)
+                net = fully_shard(net, mesh=self.fsdp_device_mesh, reshard_after_forward=True)
 
             if self.fsdp_device_mesh:
                 broadcast_dtensor_model_states(net, self.fsdp_device_mesh)
@@ -394,7 +415,121 @@ class DiffusionModel(ImaginaireModel):
         else:
             raise ValueError(f"Invalid loss_reduce: {self.loss_reduce}")
 
+        lora_mog_loss = self.compute_lora_mog_regularization_loss()
+        if lora_mog_loss is not None:
+            kendall_loss = kendall_loss + lora_mog_loss
+            output_batch["lora_mog_regularization_loss"] = lora_mog_loss.detach()
+
+        lora_expert_orthogonal_loss = self.compute_lora_expert_orthogonal_loss()
+        if lora_expert_orthogonal_loss is not None:
+            kendall_loss = kendall_loss + lora_expert_orthogonal_loss
+            output_batch["lora_expert_orthogonal_loss"] = lora_expert_orthogonal_loss.detach()
+
         return output_batch, kendall_loss
+
+    def _iter_lora_regularized_parameters(self):
+        apply_to = getattr(self.config, "lora_mog_apply_to", "lora_B")
+        for name, param in self.net.named_parameters():
+            if not param.requires_grad or "lora_" not in name:
+                continue
+            if apply_to != "all" and apply_to not in name:
+                continue
+            yield name, param
+
+    def compute_lora_mog_regularization_loss(self) -> torch.Tensor | None:
+        """Regularize trainable LoRA weights toward a small mixture of Gaussian modes."""
+        weight = float(getattr(self.config, "lora_mog_regularization_weight", 0.0))
+        if not getattr(self.config, "use_lora", False) or weight <= 0:
+            return None
+
+        num_modes = int(getattr(self.config, "lora_mog_num_modes", 4))
+        sigma = float(getattr(self.config, "lora_mog_sigma", 0.05))
+        mode_spacing = float(getattr(self.config, "lora_mog_mode_spacing", 0.05))
+        anchor_init = bool(getattr(self.config, "lora_mog_anchor_init", True))
+        if num_modes <= 0:
+            raise ValueError(f"lora_mog_num_modes must be positive, got {num_modes}")
+        if sigma <= 0:
+            raise ValueError(f"lora_mog_sigma must be positive, got {sigma}")
+
+        losses = []
+        for name, param in self._iter_lora_regularized_parameters():
+            param_fp32 = param.float()
+            mode_indices = torch.arange(num_modes, device=param_fp32.device, dtype=param_fp32.dtype)
+            mode_offsets = (mode_indices - (num_modes - 1) / 2.0) * mode_spacing
+            if anchor_init:
+                anchors = getattr(self, "_lora_mog_anchors", None)
+                if anchors is None:
+                    anchors = {}
+                    self._lora_mog_anchors = anchors
+                if name not in anchors:
+                    anchors[name] = param_fp32.detach().clone()
+                centered_param = param_fp32 - anchors[name].to(device=param_fp32.device, dtype=param_fp32.dtype)
+            else:
+                centered_param = param_fp32
+
+            param_mean = centered_param.mean()
+            mode_penalties = ((param_mean - mode_offsets) / sigma).pow(2)
+            selected_mode_penalty = torch.min(mode_penalties)
+            within_mode_penalty = (centered_param - param_mean).pow(2).mean() / (sigma * sigma)
+            losses.append(selected_mode_penalty + within_mode_penalty)
+
+        if not losses:
+            return None
+
+        regularization_loss = torch.stack(losses).mean() * weight
+        return regularization_loss
+
+    def compute_lora_expert_orthogonal_loss(self) -> torch.Tensor | None:
+        """Penalize cosine overlap among LoRA expert update directions within each adapted layer."""
+        weight = float(getattr(self.config, "lora_expert_orthogonal_weight", 0.0))
+        num_experts = int(getattr(self.config, "lora_num_experts", 1))
+        if not getattr(self.config, "use_lora", False) or weight <= 0 or num_experts <= 1:
+            return None
+
+        expert_names = [f"expert_{idx}" for idx in range(num_experts)]
+        apply_to = getattr(self.config, "lora_expert_orthogonal_apply_to", "delta_w")
+        losses = []
+        eps = 1e-8
+
+        for module in self.net.modules():
+            if not (hasattr(module, "lora_A") and hasattr(module, "lora_B")):
+                continue
+            if not all(name in module.lora_A and name in module.lora_B for name in expert_names):
+                continue
+
+            vectors = []
+            for expert_name in expert_names:
+                if apply_to == "lora_B":
+                    vector = module.lora_B[expert_name].weight.float().flatten()
+                elif apply_to == "lora_A":
+                    vector = module.lora_A[expert_name].weight.float().flatten()
+                elif apply_to == "delta_w":
+                    lora_a = module.lora_A[expert_name].weight.float()
+                    lora_b = module.lora_B[expert_name].weight.float()
+                    scaling = float(module.scaling[expert_name])
+                    vector = (lora_b @ lora_a).mul(scaling).flatten()
+                else:
+                    raise ValueError(
+                        "lora_expert_orthogonal_apply_to must be one of 'delta_w', 'lora_A', or 'lora_B', "
+                        f"got {apply_to!r}"
+                    )
+                vector_norm = vector.norm()
+                if vector_norm <= eps:
+                    continue
+                vectors.append(vector / vector_norm.clamp_min(eps))
+
+            if len(vectors) < 2:
+                continue
+
+            stacked = torch.stack(vectors, dim=0)
+            cosine = stacked @ stacked.T
+            eye = torch.eye(cosine.shape[0], device=cosine.device, dtype=torch.bool)
+            losses.append(cosine.masked_select(~eye).pow(2).mean())
+
+        if not losses:
+            return None
+
+        return torch.stack(losses).mean() * weight
 
     @staticmethod
     def get_context_parallel_group():
@@ -1039,6 +1174,99 @@ class DiffusionModel(ImaginaireModel):
             foreach=foreach,
         )
 
+    def _get_trainable_backbone_root(self, network: torch.nn.Module) -> torch.nn.Module:
+        if hasattr(network, "blocks"):
+            return network
+
+        base_model = getattr(network, "base_model", None)
+        if base_model is not None and hasattr(base_model, "model") and hasattr(base_model.model, "blocks"):
+            return base_model.model
+
+        raise AttributeError(
+            "Could not find a module with a `blocks` attribute for unfreeze_last_n_blocks. "
+            f"Top-level network type: {type(network)}"
+        )
+
+    def unfreeze_selected_base_parameters(self, network: torch.nn.Module) -> None:
+        last_n_blocks = int(getattr(self.config, "unfreeze_last_n_blocks", 0) or 0)
+        unfreeze_final_layer_config = getattr(self.config, "unfreeze_final_layer", False)
+        if isinstance(unfreeze_final_layer_config, str):
+            unfreeze_final_layer = unfreeze_final_layer_config.lower() in ["1", "true", "yes", "y"]
+        else:
+            unfreeze_final_layer = bool(unfreeze_final_layer_config)
+        if last_n_blocks == 0 and not unfreeze_final_layer:
+            return
+
+        root = self._get_trainable_backbone_root(network)
+        blocks = getattr(root, "blocks")
+        num_blocks = len(blocks)
+        if last_n_blocks > num_blocks:
+            raise ValueError(
+                f"unfreeze_last_n_blocks={last_n_blocks} exceeds available transformer blocks ({num_blocks})."
+            )
+
+        modules_to_unfreeze: list[tuple[str, torch.nn.Module]] = []
+        if last_n_blocks > 0:
+            start_idx = num_blocks - last_n_blocks
+            modules_to_unfreeze.extend((f"blocks.{idx}", blocks[idx]) for idx in range(start_idx, num_blocks))
+        if unfreeze_final_layer:
+            if not hasattr(root, "final_layer"):
+                raise AttributeError("unfreeze_final_layer=True but the network has no `final_layer` module.")
+            modules_to_unfreeze.append(("final_layer", root.final_layer))
+
+        trainable_base_params = 0
+        trainable_base_tensors = 0
+        selected_module_names = []
+        for module_name, module in modules_to_unfreeze:
+            selected_module_names.append(module_name)
+            for param_name, param in module.named_parameters():
+                if "lora_" in param_name:
+                    continue
+                if not param.requires_grad:
+                    param.requires_grad = True
+                trainable_base_params += param.numel()
+                trainable_base_tensors += 1
+
+        log.info(
+            "Unfroze base parameters for lightweight full tuning: "
+            f"modules={selected_module_names}, tensors={trainable_base_tensors}, "
+            f"parameters={trainable_base_params:,}"
+        )
+
+    def validate_lora_parameters_or_raise(
+        self,
+        network: Optional[torch.nn.Module] = None,
+        stage: str = "runtime",
+    ) -> None:
+        """Raise a clear error when LoRA adapters exist but are still all-zero."""
+        if not self.config.use_lora:
+            return
+
+        network = self.net if network is None else network
+        lora_param_count = 0
+        lora_nonzero_count = 0
+        lora_a_nonzero_count = 0
+
+        for name, param in network.named_parameters():
+            if "lora_" not in name:
+                continue
+            data = param.detach().float()
+            nonzero_count = int((data != 0).sum().item())
+            lora_param_count += data.numel()
+            lora_nonzero_count += nonzero_count
+            if "lora_A" in name:
+                lora_a_nonzero_count += nonzero_count
+
+        if lora_param_count == 0:
+            raise RuntimeError(
+                f"LoRA validation failed during {stage}: no LoRA parameters were found although config.use_lora=True."
+            )
+        if lora_nonzero_count == 0 or lora_a_nonzero_count == 0:
+            raise RuntimeError(
+                f"LoRA validation failed during {stage}: all LoRA parameters are zero after loading/building. "
+                "This usually means LoRA initialization was wiped or the loaded checkpoint contains inert adapters."
+            )
+
     def add_lora(
         self,
         network: torch.nn.Module,
@@ -1046,7 +1274,7 @@ class DiffusionModel(ImaginaireModel):
         lora_alpha: int = 4,
         lora_target_modules: str = "q_proj,k_proj,v_proj,output_proj,mlp.layer1,mlp.layer2",
         init_lora_weights: bool = True,
-    ) -> None:
+    ) -> torch.nn.Module:
         """Add LoRA (Low-Rank Adaptation) adapters to `self.net`.
 
         This function injects LoRA adapters into specified modules of the network,
@@ -1080,6 +1308,15 @@ class DiffusionModel(ImaginaireModel):
             raise ValueError(f"LoRA rank must be positive, got {lora_rank}")
         if lora_alpha <= 0:
             raise ValueError(f"LoRA alpha must be positive, got {lora_alpha}")
+        lora_num_experts = int(getattr(self.config, "lora_num_experts", 1))
+        if lora_num_experts <= 0:
+            raise ValueError(f"lora_num_experts must be positive, got {lora_num_experts}")
+        lora_expert_combine_strategy = getattr(self.config, "lora_expert_combine_strategy", "mean")
+        if lora_expert_combine_strategy not in ["sum", "mean"]:
+            raise ValueError(
+                "lora_expert_combine_strategy must be one of 'sum' or 'mean', "
+                f"got {lora_expert_combine_strategy!r}"
+            )
 
         target_modules_list = [module.strip() for module in lora_target_modules.split(",")]
         if not target_modules_list:
@@ -1099,7 +1336,11 @@ class DiffusionModel(ImaginaireModel):
         # Add LoRA to model
         self.lora_alpha = lora_alpha
 
-        log.info(f"Adding LoRA adapters: rank={lora_rank}, alpha={lora_alpha}, targets={target_modules_list}")
+        expert_names = [f"expert_{idx}" for idx in range(lora_num_experts)]
+        log.info(
+            f"Adding LoRA adapters: rank={lora_rank}, alpha={lora_alpha}, targets={target_modules_list}, "
+            f"num_experts={lora_num_experts}"
+        )
 
         lora_config = LoraConfig(
             r=lora_rank,
@@ -1109,9 +1350,21 @@ class DiffusionModel(ImaginaireModel):
         )
 
         try:
-            network = inject_adapter_in_model(lora_config, network)
+            network = inject_adapter_in_model(lora_config, network, adapter_name=expert_names[0])
         except Exception as e:
             raise RuntimeError(f"Failed to inject LoRA adapters into model: {e}") from e
+
+        if lora_num_experts > 1:
+            self.add_lora_experts_to_injected_network(
+                network=network,
+                expert_names=expert_names,
+                lora_rank=lora_rank,
+                lora_alpha=lora_alpha,
+                init_lora_weights=init_lora_weights,
+                combine_strategy=lora_expert_combine_strategy,
+            )
+        elif lora_expert_combine_strategy == "mean":
+            self.scale_lora_experts(network=network, expert_names=expert_names, scale=1.0)
 
         # Count and log LoRA parameters
         lora_params = 0
@@ -1126,3 +1379,55 @@ class DiffusionModel(ImaginaireModel):
         log.info(
             f"LoRA injection successful: {lora_params:,} trainable parameters out of {total_params:,} total ({100 * lora_params / total_params:.3f}%)"
         )
+        # Return the PEFT-wrapped module so callers do not accidentally keep using the pre-injection reference.
+        return network
+
+    def add_lora_experts_to_injected_network(
+        self,
+        network: torch.nn.Module,
+        expert_names: list[str],
+        lora_rank: int,
+        lora_alpha: int,
+        init_lora_weights: bool,
+        combine_strategy: str,
+    ) -> None:
+        """Add extra LoRA adapters to every PEFT-injected LoRA layer and activate them all."""
+        added_layers = 0
+        expert_scale = 1.0 / len(expert_names) if combine_strategy == "mean" else 1.0
+        for module in network.modules():
+            if not (hasattr(module, "update_layer") and hasattr(module, "lora_A") and hasattr(module, "lora_B")):
+                continue
+            for expert_name in expert_names[1:]:
+                if expert_name in module.lora_A:
+                    continue
+                module.update_layer(
+                    adapter_name=expert_name,
+                    r=lora_rank,
+                    lora_alpha=lora_alpha,
+                    lora_dropout=0.0,
+                    init_lora_weights=init_lora_weights,
+                    use_rslora=False,
+                    use_dora=False,
+                    use_alora=False,
+                    lora_bias=False,
+                    inference_mode=False,
+                )
+            for expert_name in expert_names:
+                if expert_name in module.scaling:
+                    module.scaling[expert_name] = module.scaling[expert_name] * expert_scale
+            module.set_adapter(expert_names, inference_mode=False)
+            added_layers += 1
+
+        if hasattr(network, "set_adapter"):
+            network.set_adapter(expert_names, inference_mode=False)
+
+        log.info(f"Activated {len(expert_names)} LoRA experts on {added_layers} adapted layers.")
+
+    def scale_lora_experts(self, network: torch.nn.Module, expert_names: list[str], scale: float) -> None:
+        """Scale active LoRA expert outputs without changing parameter shapes."""
+        for module in network.modules():
+            if not hasattr(module, "scaling"):
+                continue
+            for expert_name in expert_names:
+                if expert_name in module.scaling:
+                    module.scaling[expert_name] = module.scaling[expert_name] * scale

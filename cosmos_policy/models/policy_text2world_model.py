@@ -207,6 +207,12 @@ class CosmosPolicyModelConfig(BaseText2WorldModelConfig):
     # Action loss multiplier (if greater than 1, upweights loss on predicting actions relative to other losses)
     # (Must be an integer - or will be cast to an integer later!)
     action_loss_multiplier: int = 1
+    # Upweight all future-state targets (future proprio / wrist / third-person images) on world-model samples.
+    # This lets LoRA fine-tuning focus more of its limited capacity on rollout future-state prediction.
+    world_model_future_state_loss_multiplier: float = 1.0
+    # Extra multiplier applied only to future wrist-image targets on world-model samples.
+    # Use this when wrist-image errors stay high even after LR / batch / scheduler tuning.
+    world_model_future_wrist_image_loss_multiplier: float = 1.0
 
     def __attrs_post_init__(self):
         super().__attrs_post_init__()
@@ -214,6 +220,12 @@ class CosmosPolicyModelConfig(BaseText2WorldModelConfig):
             self.mask_loss_for_action_future_state_prediction and self.mask_value_prediction_loss_for_policy_prediction
         ), (
             "Cannot enable both mask_loss_for_action_future_state_prediction and mask_value_prediction_loss_for_policy_prediction!"
+        )
+        assert self.world_model_future_state_loss_multiplier > 0, (
+            "world_model_future_state_loss_multiplier must be positive!"
+        )
+        assert self.world_model_future_wrist_image_loss_multiplier > 0, (
+            "world_model_future_wrist_image_loss_multiplier must be positive!"
         )
 
 
@@ -413,7 +425,8 @@ class CosmosPolicyDiffusionModel(BaseDiffusionModel):
 
         # Construct mask to support masking out loss (or scaling it by some multiplier) for different types of predictions
         B, T = x0_B_C_T_H_W.shape[0], x0_B_C_T_H_W.shape[2]
-        final_mask_B_T = torch.ones((B, T), dtype=torch.long, device=sigma_B_T.device)  # All 1s mask initially
+        # Use float mask so we can support both binary masking and continuous per-target loss multipliers.
+        final_mask_B_T = torch.ones((B, T), dtype=torch.float32, device=sigma_B_T.device)  # All 1s mask initially
 
         # If using input masking for value prediction, mask out the loss for everything except the value prediction
         # This is necessary since otherwise the loss will be computed for all latent frames, not just the value prediction frame
@@ -421,7 +434,7 @@ class CosmosPolicyDiffusionModel(BaseDiffusionModel):
             self.config.mask_current_state_action_for_value_prediction
             or self.config.mask_future_state_for_qvalue_prediction
         ):
-            mask_B_T = torch.ones((B, T), dtype=torch.long, device=sigma_B_T.device)  # All 1s mask
+            mask_B_T = torch.ones((B, T), dtype=torch.float32, device=sigma_B_T.device)  # All 1s mask
             # Rollout value-function samples (rollout_data_mask == 1 and value_function_sample_mask == 1)
             value_idx_B = (
                 ((rollout_data_mask == 1) & (value_function_sample_mask == 1)).to(torch.long).to(sigma_B_T.device)
@@ -443,7 +456,7 @@ class CosmosPolicyDiffusionModel(BaseDiffusionModel):
         if self.config.mask_loss_for_action_future_state_prediction:
             B, T = x0_B_C_T_H_W.shape[0], x0_B_C_T_H_W.shape[2]
             mask_B_T = torch.zeros(
-                (B, T), dtype=torch.long, device=sigma_B_T.device
+                (B, T), dtype=torch.float32, device=sigma_B_T.device
             )  # All 0s mask, to be filled with 1s for the relevant timesteps
             # Demo samples (rollout_data_mask == 0)
             demo_idx_B = (rollout_data_mask == 0).to(torch.long).to(sigma_B_T.device)
@@ -493,7 +506,7 @@ class CosmosPolicyDiffusionModel(BaseDiffusionModel):
             )
             B, T = x0_B_C_T_H_W.shape[0], x0_B_C_T_H_W.shape[2]
             mask_B_T = torch.zeros(
-                (B, T), dtype=torch.long, device=sigma_B_T.device
+                (B, T), dtype=torch.float32, device=sigma_B_T.device
             )  # All 0s mask, to be filled with 1s for the relevant timesteps
             # Demo samples (rollout_data_mask == 0)
             demo_idx_B = (rollout_data_mask == 0).to(torch.long).to(sigma_B_T.device)
@@ -541,9 +554,49 @@ class CosmosPolicyDiffusionModel(BaseDiffusionModel):
         # If applicable, upweight the loss on the action predictions by a factor of `action_loss_multiplier`
         if self.config.action_loss_multiplier != 1:
             # Only upweight the loss on the action indices
-            final_mask_B_T[batch_indices, action_indices] = final_mask_B_T[batch_indices, action_indices] * int(
-                self.config.action_loss_multiplier
+            final_mask_B_T[batch_indices, action_indices] = (
+                final_mask_B_T[batch_indices, action_indices] * float(self.config.action_loss_multiplier)
             )
+
+        if (
+            self.config.world_model_future_state_loss_multiplier != 1.0
+            or self.config.world_model_future_wrist_image_loss_multiplier != 1.0
+        ):
+            world_idx_B = ((rollout_data_mask == 1) & (world_model_sample_mask == 1)).to(torch.bool).to(sigma_B_T.device)
+            if torch.any(world_idx_B):
+                world_batch_indices = torch.nonzero(world_idx_B, as_tuple=False).squeeze(-1).to(torch.long)
+                # First upweight all world-model future-state targets together so the model spends more gradient budget on rollout dynamics.
+                if self.config.world_model_future_state_loss_multiplier != 1.0:
+                    if torch.all(future_image_indices != -1):
+                        final_mask_B_T[world_batch_indices, future_image_indices[world_batch_indices]] *= float(
+                            self.config.world_model_future_state_loss_multiplier
+                        )
+                    if future_image2_indices is not None and torch.all(future_image2_indices != -1):
+                        final_mask_B_T[world_batch_indices, future_image2_indices[world_batch_indices]] *= float(
+                            self.config.world_model_future_state_loss_multiplier
+                        )
+                    if torch.all(future_wrist_image_indices != -1):
+                        final_mask_B_T[world_batch_indices, future_wrist_image_indices[world_batch_indices]] *= float(
+                            self.config.world_model_future_state_loss_multiplier
+                        )
+                    if future_wrist_image2_indices is not None and torch.all(future_wrist_image2_indices != -1):
+                        final_mask_B_T[
+                            world_batch_indices, future_wrist_image2_indices[world_batch_indices]
+                        ] *= float(self.config.world_model_future_state_loss_multiplier)
+                    if torch.all(future_proprio_indices != -1):
+                        final_mask_B_T[world_batch_indices, future_proprio_indices[world_batch_indices]] *= float(
+                            self.config.world_model_future_state_loss_multiplier
+                        )
+                # Then add an extra wrist-only boost for the hardest observation channel.
+                if self.config.world_model_future_wrist_image_loss_multiplier != 1.0:
+                    if torch.all(future_wrist_image_indices != -1):
+                        final_mask_B_T[world_batch_indices, future_wrist_image_indices[world_batch_indices]] *= float(
+                            self.config.world_model_future_wrist_image_loss_multiplier
+                        )
+                    if future_wrist_image2_indices is not None and torch.all(future_wrist_image2_indices != -1):
+                        final_mask_B_T[
+                            world_batch_indices, future_wrist_image2_indices[world_batch_indices]
+                        ] *= float(self.config.world_model_future_wrist_image_loss_multiplier)
 
         # extra loss mask for each sample, for example, human faces, hands
         pred_mse_B_C_T_H_W = (x0_B_C_T_H_W - model_pred.x0) ** 2
@@ -557,6 +610,8 @@ class CosmosPolicyDiffusionModel(BaseDiffusionModel):
             or self.config.mask_current_state_action_for_value_prediction
             or self.config.mask_future_state_for_qvalue_prediction
             or self.config.action_loss_multiplier != 1
+            or self.config.world_model_future_state_loss_multiplier != 1.0
+            or self.config.world_model_future_wrist_image_loss_multiplier != 1.0
         ):
             kendall_loss = kendall_loss * rearrange(final_mask_B_T, "b t -> b 1 t 1 1")
 

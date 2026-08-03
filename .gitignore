@@ -1,2 +1,34 @@
 /.cuda-name
 /build
+
+# Local environments and editor state
+/.venv*
+/.local/
+/.vscode/
+/.codex
+/.codex/
+/.libero_config/
+__pycache__/
+*.py[cod]
+
+# Downloaded datasets, simulators, assets, and model weights
+/LIBERO-Cosmos-Policy/
+/LIBERO-assets/
+/RoboCasa-Cosmos-Policy*/
+/robocasa-cosmos-policy/
+/models/
+*.hdf5
+*.pt
+*.pth
+*.pkl
+
+# Training and evaluation artifacts
+/cosmos_policy/cosmos_v2_lora/
+/cosmos_predict2_2b_480p_robocasa_lora_single_gpu/
+/eval_outputs/
+/rollouts/
+wandb/
+*.console.log
+*.stdout.log
+cosmos_policy/experiments/robot/*/logs/
+*.mp4

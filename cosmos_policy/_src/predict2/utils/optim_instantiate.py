@@ -14,6 +14,8 @@
 # limitations under the License.
 
 
+from typing import Optional
+
 import hydra
 import torch
 from omegaconf import ListConfig
@@ -21,6 +23,14 @@ from torch import nn
 
 from cosmos_policy._src.imaginaire.utils import log
 from cosmos_policy._src.predict2.utils.fused_adam_dtensor import FusedAdam
+
+
+def _optional_float(value):
+    if value is None:
+        return None
+    if isinstance(value, str) and value.lower() in ["", "none", "null"]:
+        return None
+    return float(value)
 
 
 def get_regular_param_group(net: nn.Module):
@@ -41,22 +51,62 @@ def get_base_optimizer(
     lr: float,
     weight_decay: float,
     optim_type: str = "adamw",
+    lora_lr: Optional[float] = None,
+    unfrozen_base_lr: Optional[float] = None,
     **kwargs,
 ) -> torch.optim.Optimizer:
-    net_decay_param, net_nodecay_param = get_regular_param_group(model)
+    lr = float(lr)
+    lora_lr = _optional_float(lora_lr)
+    unfrozen_base_lr = _optional_float(unfrozen_base_lr)
 
-    num_decay_params = sum(p.numel() for p in net_decay_param)
-    num_nodecay_params = sum(p.numel() for p in net_nodecay_param)
-    net_param_total = num_decay_params + num_nodecay_params
-    log.critical(f"total num parameters : {net_param_total:,}")
+    trainable_params = {pn: p for pn, p in model.named_parameters() if p.requires_grad}
+    lora_params = [p for n, p in trainable_params.items() if "lora_" in n]
+    unfrozen_base_params = [p for n, p in trainable_params.items() if "lora_" not in n]
 
-    param_group = [
-        {
-            "params": net_decay_param + net_nodecay_param,
-            "lr": lr,
-            "weight_decay": weight_decay,
-        },
-    ]
+    lora_param_total = sum(p.numel() for p in lora_params)
+    unfrozen_base_param_total = sum(p.numel() for p in unfrozen_base_params)
+    net_param_total = lora_param_total + unfrozen_base_param_total
+    log.critical(f"total num trainable parameters : {net_param_total:,}")
+    if lora_param_total:
+        log.critical(f"  LoRA trainable parameters : {lora_param_total:,}")
+    if unfrozen_base_param_total:
+        log.critical(f"  unfrozen base trainable parameters : {unfrozen_base_param_total:,}")
+
+    if unfrozen_base_lr is not None:
+        param_group = []
+        if lora_params:
+            lora_group_lr = lr if lora_lr is None else lora_lr
+            param_group.append(
+                {
+                    "params": lora_params,
+                    "lr": lora_group_lr,
+                    "weight_decay": weight_decay,
+                }
+            )
+            log.critical(f"  optimizer LoRA lr : {lora_group_lr}")
+        if unfrozen_base_params:
+            param_group.append(
+                {
+                    "params": unfrozen_base_params,
+                    "lr": unfrozen_base_lr,
+                    "weight_decay": weight_decay,
+                }
+            )
+            log.critical(f"  optimizer unfrozen base lr : {unfrozen_base_lr}")
+    else:
+        net_decay_param, net_nodecay_param = get_regular_param_group(model)
+        param_group = [
+            {
+                "params": net_decay_param + net_nodecay_param,
+                "lr": lr,
+                "weight_decay": weight_decay,
+            },
+        ]
+        if unfrozen_base_param_total:
+            log.warning(
+                "Found non-LoRA trainable parameters but optimizer.unfrozen_base_lr is not set. "
+                f"Using the main optimizer.lr={lr} for all trainable parameters."
+            )
 
     if optim_type == "adamw":
         opt_cls = torch.optim.AdamW
@@ -82,7 +132,5 @@ def get_base_scheduler(
 
     return torch.optim.lr_scheduler.LambdaLR(
         optimizer,
-        lr_lambda=[
-            net_scheduler.schedule,
-        ],
+        lr_lambda=[net_scheduler.schedule for _ in optimizer.param_groups],
     )

@@ -480,6 +480,114 @@ class DistributedCheckpointer(AbstractCheckpointer):
             self.staging_ckpt_file = None
             self.staging_stream = torch.cuda.Stream()
 
+    def _is_pt_checkpoint_path(self, checkpoint_path: Optional[str]) -> bool:
+        return bool(checkpoint_path) and str(checkpoint_path).endswith(".pt")
+
+    def _load_pt_checkpoint_file(self, checkpoint_path: str) -> Dict[str, Any]:
+        # Consolidated `.pt` checkpoints are still used as the base-model init path for LoRA training.
+        # DCP training must support them so the run does not silently fall back to "train from scratch".
+        checkpoint_state = easy_io.load(checkpoint_path)
+        if not isinstance(checkpoint_state, dict):
+            raise TypeError(f"Expected dict-like checkpoint at {checkpoint_path}, but got {type(checkpoint_state)}")
+        return checkpoint_state
+
+    def _extract_model_state_from_pt_checkpoint(self, checkpoint_state: Dict[str, Any]) -> Dict[str, Any]:
+        if "model" in checkpoint_state:
+            return checkpoint_state["model"]
+        if "state_dict" in checkpoint_state:
+            return checkpoint_state["state_dict"]
+        return checkpoint_state
+
+    def _summarize_checkpoint_keys(self, keys: List[str], max_items: int = 10) -> str:
+        if not keys:
+            return ""
+        if len(keys) <= max_items:
+            return ", ".join(keys)
+        return ", ".join(keys[:max_items]) + f", ... (+{len(keys) - max_items} more)"
+
+    def _load_model_from_pt_checkpoint(self, model: ImaginaireModel, checkpoint_state: Dict[str, Any]) -> None:
+        model_state = self._extract_model_state_from_pt_checkpoint(checkpoint_state)
+        if not isinstance(model_state, dict):
+            raise TypeError(f"Expected dict-like model state inside .pt checkpoint, but got {type(model_state)}")
+
+        load_ema_to_reg = self.config_checkpoint.load_ema_to_reg
+        if load_ema_to_reg and not any(key.startswith("net_ema.") for key in model_state.keys()):
+            # Official consolidated base checkpoints may only expose `net.*` weights.
+            # Fall back to regular loading instead of discarding the whole base model init.
+            log.warning(
+                "load_ema_to_reg=True but consolidated .pt checkpoint has no net_ema.* keys; "
+                "falling back to regular net.* loading."
+            )
+            load_ema_to_reg = False
+
+        _model_wrapper = ModelWrapper(model, load_ema_to_reg=load_ema_to_reg)
+        _state_dict = _model_wrapper.state_dict()
+        missing_keys = []
+        unexpected_keys = []
+
+        # Match against the checkpoint-shaped state dict produced by ModelWrapper so LoRA key remapping
+        # and optional EMA-to-regular loading stay consistent between `.pt` and DCP initialization paths.
+        for key in list(_state_dict.keys()):
+            if key in model_state:
+                _state_dict[key] = model_state[key]
+            else:
+                missing_keys.append(key)
+
+        for key in model_state.keys():
+            if key not in _state_dict and "_extra_state" not in key:
+                unexpected_keys.append(key)
+
+        if self.strict_resume and (missing_keys or unexpected_keys):
+            raise RuntimeError(
+                "Strict checkpoint load failed for consolidated .pt checkpoint. "
+                f"missing_keys=[{self._summarize_checkpoint_keys(missing_keys)}], "
+                f"unexpected_keys=[{self._summarize_checkpoint_keys(unexpected_keys)}]"
+            )
+
+        if missing_keys:
+            log.warning(f"Missing keys while loading consolidated .pt checkpoint: {self._summarize_checkpoint_keys(missing_keys)}")
+        if unexpected_keys:
+            log.warning(
+                f"Unexpected keys while loading consolidated .pt checkpoint: {self._summarize_checkpoint_keys(unexpected_keys)}"
+            )
+
+        _model_wrapper.load_state_dict(_state_dict)
+
+    def _cleanup_old_checkpoints(self) -> None:
+        # Retain only the latest N DCP iteration directories so repeated 500-step saves do not fill the disk.
+        max_to_keep = int(getattr(self.config_checkpoint, "max_to_keep", 0) or 0)
+        if max_to_keep <= 0:
+            return
+
+        try:
+            checkpoint_dirs = list(
+                easy_io.list_dir_or_file(
+                    self.save_dirname,
+                    list_dir=True,
+                    list_file=False,
+                    recursive=False,
+                    backend_key=self.save_s3_backend_key,
+                )
+            )
+            iter_dirs = []
+            for rel_dir in checkpoint_dirs:
+                match = re.fullmatch(r"iter_(\d{9})", os.path.basename(rel_dir))
+                if match is None:
+                    continue
+                iter_dirs.append((int(match.group(1)), rel_dir))
+
+            if len(iter_dirs) <= max_to_keep:
+                return
+
+            stale_iter_dirs = sorted(iter_dirs)[: len(iter_dirs) - max_to_keep]
+            for _, rel_dir in stale_iter_dirs:
+                full_dir = os.path.join(self.save_dirname, rel_dir)
+                easy_io.rmtree(full_dir, backend_key=self.save_s3_backend_key)
+                self.print(f"Removed stale checkpoint directory: {full_dir}")
+        except Exception as e:  # noqa: BLE001
+            # Cleanup is best-effort; training progress should win over retention bookkeeping failures.
+            log.warning(f"Checkpoint cleanup failed: {e}", rank0_only=not self.verbose)
+
     def keys_to_resume_during_load(self) -> Tuple[Set, Union[str, None]]:
         latest_checkpoint_file = self._read_latest_checkpoint_file()
 
@@ -490,12 +598,14 @@ class DistributedCheckpointer(AbstractCheckpointer):
             checkpoint_path = os.path.join(self.load_dirname, latest_checkpoint_file)
             resume_keys.extend(self.KEYS_TO_SAVE)
         else:
-            if self.load_path and not str(self.load_path).endswith(".pt"):
+            if self.load_path:
                 # 2. Load the module weights specified by config_checkpoint.path.
                 checkpoint_path = self.load_path
                 if self.load_s3_backend_key:
                     checkpoint_path = f"s3://{self.config_checkpoint.load_from_object_store.bucket}/{checkpoint_path}"
-                    if not re.search(r"/checkpoints/iter_\d{9}/?$", checkpoint_path):
+                    if (not self._is_pt_checkpoint_path(checkpoint_path)) and (
+                        not re.search(r"/checkpoints/iter_\d{9}/?$", checkpoint_path)
+                    ):
                         old_ckpt_path = checkpoint_path
                         # If path doesn't end with specific checkpoint, read latest checkpoint file
                         latest_ckpt_path = os.path.join(checkpoint_path, "checkpoints/latest_checkpoint.txt")
@@ -543,7 +653,38 @@ class DistributedCheckpointer(AbstractCheckpointer):
 
         if checkpoint_path is not None:
             self._check_checkpoint_exists(checkpoint_path)
+            pt_checkpoint_state = None
+            callback_state_dict = None
+            if self._is_pt_checkpoint_path(checkpoint_path):
+                pt_checkpoint_state = self._load_pt_checkpoint_file(checkpoint_path)
+                callback_state_dict = pt_checkpoint_state
             for key in resume_keys:
+                if pt_checkpoint_state is not None:
+                    if key == "model":
+                        log.info("- Loading the model from consolidated .pt checkpoint...")
+                        self._load_model_from_pt_checkpoint(model, pt_checkpoint_state)
+                    elif key == "optim":
+                        log.info("- Loading the optimizer from consolidated .pt checkpoint...")
+                        optim_state = pt_checkpoint_state.get("optimizer", pt_checkpoint_state.get("optim"))
+                        if optim_state is None:
+                            raise KeyError("optimizer/optim state not found in consolidated .pt checkpoint")
+                        optimizer.load_state_dict(optim_state)
+                    elif key == "scheduler":
+                        log.info("- Loading the scheduler from consolidated .pt checkpoint...")
+                        scheduler_state = pt_checkpoint_state.get("scheduler")
+                        if scheduler_state is None:
+                            raise KeyError("scheduler state not found in consolidated .pt checkpoint")
+                        scheduler.load_state_dict(scheduler_state)
+                    elif key == "trainer":
+                        log.info("- Loading the trainer state from consolidated .pt checkpoint...")
+                        if "grad_scaler" not in pt_checkpoint_state or "iteration" not in pt_checkpoint_state:
+                            raise KeyError("grad_scaler/iteration state not found in consolidated .pt checkpoint")
+                        grad_scaler.load_state_dict(pt_checkpoint_state["grad_scaler"])
+                        iteration = pt_checkpoint_state["iteration"]
+                    else:
+                        raise ValueError(f"Invalid key: {key}. not support to resume.")
+                    continue
+
                 load_planner = DefaultLoadPlanner(allow_partial_load=True)
                 if hasattr(load_planner, "set_partial_channel_weight"):
                     log.critical(f"set_partial_channel_weight: {self.config_checkpoint.dcp_allow_mismatched_size}")
@@ -560,6 +701,7 @@ class DistributedCheckpointer(AbstractCheckpointer):
 
                     dcp_load_state_dict(_state_dict, storage_reader, load_planner)
                     _model_wrapper.load_state_dict(_state_dict)
+                    callback_state_dict = _state_dict
                 elif key == "optim":
                     log.info("- Loading the optimizer...")
                     _optim_wrapper = OptimizerWrapper(model, optimizer)
@@ -570,6 +712,7 @@ class DistributedCheckpointer(AbstractCheckpointer):
                         planner=load_planner,
                     )
                     _optim_wrapper.load_state_dict(_state_dict)
+                    callback_state_dict = _state_dict
                 elif key == "scheduler":
                     log.info("- Loading the scheduler...")
                     _state_dict = scheduler.state_dict()
@@ -579,6 +722,7 @@ class DistributedCheckpointer(AbstractCheckpointer):
                         planner=load_planner,
                     )
                     scheduler.load_state_dict(_state_dict)
+                    callback_state_dict = _state_dict
                 elif key == "trainer":
                     log.info("- Loading the trainer...")
                     _state_dict = {
@@ -592,14 +736,19 @@ class DistributedCheckpointer(AbstractCheckpointer):
                     )
                     grad_scaler.load_state_dict(_state_dict["grad_scaler"])
                     iteration = _state_dict["iteration"]
+                    callback_state_dict = _state_dict
                 else:
                     raise ValueError(f"Invalid key: {key}. not support to resume.")
             if self.callbacks is not None:
-                self.callbacks.on_load_checkpoint(model, state_dict=_state_dict)
+                self.callbacks.on_load_checkpoint(model, state_dict=callback_state_dict)
             log.critical(f"Loaded checkpoint from {checkpoint_path} in iteration {iteration}")
         else:
             log.info("Training from scratch.")
         torch.cuda.empty_cache()
+
+        # Surface inert LoRA checkpoints immediately instead of letting evaluation/training proceed with no adapter effect.
+        if hasattr(model, "validate_lora_parameters_or_raise"):
+            model.validate_lora_parameters_or_raise(stage="checkpoint load")
 
         if self.callbacks is not None:
             self.callbacks.on_load_checkpoint_end(model, iteration=iteration, checkpoint_path=checkpoint_path)
@@ -688,9 +837,13 @@ class DistributedCheckpointer(AbstractCheckpointer):
                 planner=DefaultSavePlanner(dedup_save_to_lowest_rank=True),
             )
 
+        torch.distributed.barrier()
+
         if distributed.is_rank0():
             print(f"Saving last checkpoint file {checkpoint_file}")
             self._write_latest_checkpoint_file(checkpoint_file)
+            # Cleanup runs after the new checkpoint is fully visible so `latest_checkpoint.txt` never points to a deleted dir.
+            self._cleanup_old_checkpoints()
 
         log.critical(f"Saved checkpoint to {os.path.join(self.save_dirname, checkpoint_file)}", rank0_only=True)
 
